@@ -19,7 +19,7 @@ emotion_analyzer = pipeline(
 
 @app.post("/transcribe")
 async def transcribe(file: UploadFile = File(...)):
-    if not file.content_type.startswith("audio/"):
+    if not (file.content_type or "").startswith("audio/"):
         raise HTTPException(status_code=400, detail="Invalid audio file")
 
     try:
@@ -36,6 +36,7 @@ async def transcribe(file: UploadFile = File(...)):
 
         return {
             "text": text,
+            "language": result.get("language"),
             "top_emotion": top_emotion,
             "all_emotions": emotions
         }

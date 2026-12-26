@@ -1,90 +1,74 @@
-import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/lib/auth";
+import { NextRequest } from "next/server";
 import { HttpStatus } from "@/lib/http-status";
-import uploadFile from "@/helper/s3-upload";
-import { PrismaClient } from "@/app/generated/prisma";
-import { v4 as uuidv4 } from 'uuid';
+import { fail, getUser, ok, serverError, unauthorized } from "@/lib/api-server";
+import { prisma } from "@/lib/prisma";
+import { uploadAudio } from "@/lib/s3";
 
-const prisma = new PrismaClient();
+const MAX_BYTES = 50 * 1024 * 1024;
+const AUDIO_EXTENSION = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|webm|mp4)$/i;
 
 export async function POST(req: NextRequest) {
-    const session = await auth.api.getSession({
-        headers: req.headers
+  try {
+    const user = await getUser(req);
+    if (!user) return unauthorized();
+
+    const formData = await req.formData();
+    const file = formData.get("file");
+    const journalId = formData.get("journalId");
+    const duration = Number(formData.get("duration"));
+
+    if (!(file instanceof File) || typeof journalId !== "string") {
+      return fail("Choose an audio file to add.", HttpStatus.BAD_REQUEST);
+    }
+    if (!file.type.startsWith("audio/") && !AUDIO_EXTENSION.test(file.name)) {
+      return fail(
+        "That file isn't audio. Use MP3, WAV, M4A or similar.",
+        HttpStatus.BAD_REQUEST
+      );
+    }
+    if (file.size === 0) {
+      return fail("That recording is empty.", HttpStatus.BAD_REQUEST);
+    }
+    if (file.size > MAX_BYTES) {
+      return fail(
+        "That file is over 50 MB. Use a shorter or more compressed recording.",
+        HttpStatus.PAYLOAD_TOO_LARGE
+      );
+    }
+
+    const journal = await prisma.journal.findFirst({
+      where: { id: journalId, userId: user.id },
+      select: { id: true },
     });
-    if (!session?.user) {
-        return NextResponse.json({
-            success: false,
-            message: "Please login before creating journal",
-            error: {
-                message: "Unauthorized access"
-            }
-        },{
-            status: HttpStatus.UNAUTHORIZED
-        });
+    if (!journal) {
+      return fail(
+        "This journal doesn't exist or was deleted.",
+        HttpStatus.NOT_FOUND
+      );
     }
 
-    try {
-        const userId = session.user.id;
-
-        const formData = await req.formData();
-        const file = formData.get('file') as File;
-        const journalId = formData.get("journalId") as string;
-        
-        if (!file || !journalId) {
-            return NextResponse.json({
-                success: false,
-                message: "Missing required fields",
-                error: {
-                    message: "Missing file or journal id"
-                }
-            },{
-                status: HttpStatus.BAD_REQUEST
-            });
-        }
-
-        const bytes = await file.arrayBuffer();
-        const buffer = Buffer.from(bytes);
-
-        const s3Url = await uploadFile({
-            buffer: buffer,
-            originalname: `${uuidv4()}-${file.name}` || "unknown",
-        });
-
-        if(!s3Url) {
-            return NextResponse.json({
-                success: false,
-                message: "Failed to upload entry",
-                error: {
-                    message: "Failed to upload entry"
-                }
-            }, {
-                status: HttpStatus.INTERNAL_SERVER_ERROR
-            })
-        }
-
-        const entry = await prisma.entry.create({
-            data: {
-                userId,
-                journalId,
-                audioUrl: s3Url
-            }
-        })
-
-        return NextResponse.json({
-            success: true,
-            message: "Audio uploaded successfully",
-            data: entry
-        },{
-            status: HttpStatus.CREATED
-        });
-
-    } catch (error) {
-        return NextResponse.json({
-            success: false,
-            message: "Failed to upload file",
-            error: error,
-        },{
-            status: HttpStatus.INTERNAL_SERVER_ERROR
-        });
+    const audioUrl = await uploadAudio({
+      body: Buffer.from(await file.arrayBuffer()),
+      filename: file.name,
+      contentType: file.type || undefined,
+    });
+    if (!audioUrl) {
+      return fail(
+        "The recording couldn't be stored. Try again.",
+        HttpStatus.BAD_GATEWAY
+      );
     }
+
+    const entry = await prisma.entry.create({
+      data: {
+        userId: user.id,
+        journalId,
+        audioUrl,
+        duration: Number.isFinite(duration) && duration > 0 ? duration : null,
+      },
+    });
+    return ok(entry, "Entry saved", HttpStatus.CREATED);
+  } catch (error) {
+    return serverError(error);
+  }
 }

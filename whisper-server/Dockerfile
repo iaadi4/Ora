@@ -1,9 +1,11 @@
 FROM python:3.11-slim
 
-WORKDIR /
+WORKDIR /app
 
+# Whisper shells out to ffmpeg to decode audio.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

@@ -1,151 +1,78 @@
-import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/lib/auth";
+import { NextRequest } from "next/server";
 import { HttpStatus } from "@/lib/http-status";
-import { PrismaClient } from "@/app/generated/prisma";
+import { fail, getUser, ok, serverError, unauthorized } from "@/lib/api-server";
+import { prisma } from "@/lib/prisma";
 
-const prisma = new PrismaClient();
+const MAX_TITLE_LENGTH = 80;
 
 export async function POST(req: NextRequest) {
-    try {
-        const session = await auth.api.getSession({
-            headers: req.headers
-        })
-        const user = session?.user;
-        if(!user) {
-            return NextResponse.json({
-                success: false,
-                message: "Please login before creating journal",
-                error: {
-                    message: "Unauthorized access"
-                }
-            }, {
-                status: HttpStatus.UNAUTHORIZED
-            })
-        }
+  try {
+    const user = await getUser(req);
+    if (!user) return unauthorized();
 
-        const { title } = await req.json();
-        if(!title) {
-            return NextResponse.json({
-                success: false,
-                message: "Title is required for creating journal",
-                error: {
-                    message: "Missing title"
-                }
-            }, {
-                status: HttpStatus.BAD_REQUEST
-            })
-        }
-        const userId = user.id;
-        const journal = await prisma.journal.create({
-            data: {
-                title,
-                userId
-            }
-        })
-        return NextResponse.json({
-            success: true,
-            message: "Journal created successfully",
-            data: journal
-        }, {
-            status: HttpStatus.CREATED
-        })
-    } catch (error) {
-        console.error(error);
-        return NextResponse.json({
-            success: false,
-            message: "Internal Server error",
-            error: error
-        }, {
-            status: HttpStatus.INTERNAL_SERVER_ERROR
-        })
+    const body = await req.json().catch(() => null);
+    const title = typeof body?.title === "string" ? body.title.trim() : "";
+    if (!title) {
+      return fail("Give the journal a title.", HttpStatus.BAD_REQUEST);
     }
+    if (title.length > MAX_TITLE_LENGTH) {
+      return fail(
+        `Keep the title under ${MAX_TITLE_LENGTH} characters.`,
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const journal = await prisma.journal.create({
+      data: { title, userId: user.id },
+    });
+    return ok(journal, "Journal created", HttpStatus.CREATED);
+  } catch (error) {
+    return serverError(error);
+  }
 }
 
+/**
+ * Lists the signed-in user's journals, most recently active first.
+ * `?top=true` returns only the three with the most recordings.
+ */
 export async function GET(req: NextRequest) {
-    try {
-        const session = await auth.api.getSession({
-            headers: req.headers
-        });
-        const user = session?.user;
+  try {
+    const user = await getUser(req);
+    if (!user) return unauthorized();
 
-        if (!user) {
-            return NextResponse.json({
-                success: false,
-                message: "Please login to view journals",
-                error: {
-                    message: "Unauthorized access"
-                }
-            }, {
-                status: HttpStatus.UNAUTHORIZED
-            });
-        }
+    const journals = await prisma.journal.findMany({
+      where: { userId: user.id },
+      include: {
+        entries: {
+          select: { sentiment: true, duration: true, createdAt: true },
+          orderBy: { createdAt: "asc" },
+        },
+      },
+    });
 
-        const { searchParams } = new URL(req.url);
-        const top = searchParams.get("top");
+    let summaries = journals.map(({ entries, ...journal }) => ({
+      ...journal,
+      entryCount: entries.length,
+      lastEntryAt: entries.at(-1)?.createdAt ?? null,
+      moods: entries.map((entry) => ({
+        label:
+          (entry.sentiment as { label?: string } | null)?.label ?? null,
+        duration: entry.duration,
+      })),
+    }));
 
-        const userId = user.id;
+    const lastActive = (j: (typeof summaries)[number]) =>
+      Math.max(j.updatedAt.getTime(), j.lastEntryAt?.getTime() ?? 0);
+    summaries.sort((a, b) => lastActive(b) - lastActive(a));
 
-        if (top === "true") {
-            const topJournals = await prisma.journal.findMany({
-                where: {
-                    userId
-                },
-                include: {
-                    entries: true
-                }
-            });
-
-            const sorted = topJournals
-                .map(j => ({ ...j, entryCount: j.entries.length }))
-                .sort((a, b) => b.entryCount - a.entryCount)
-                .slice(0, 3)
-                .map(journal => {
-                    const { ...rest } = journal;
-                    return rest;
-                });
-                     
-            return NextResponse.json({
-                success: true,
-                message: "Top 3 journals fetched",
-                data: sorted
-            }, {
-                status: HttpStatus.OK
-            });
-        }
-
-        const journals = await prisma.journal.findMany({
-            where: {
-                userId
-            },
-            include: {
-                entries: true
-            }
-        });
-
-        const journalsWithCount = journals.map(journal => {
-            const { entries, ...rest } = journal;
-            return {
-                ...rest,
-                entryCount: entries.length
-            };
-        });
-
-        return NextResponse.json({
-            success: true,
-            message: "Journals fetched",
-            data: journalsWithCount
-        }, {
-            status: HttpStatus.OK
-        });
-
-    } catch (error) {
-        console.error(error);
-        return NextResponse.json({
-            success: false,
-            message: "Internal Server Error",
-            error
-        }, {
-            status: HttpStatus.INTERNAL_SERVER_ERROR
-        });
+    if (new URL(req.url).searchParams.get("top") === "true") {
+      summaries = [...summaries]
+        .sort((a, b) => b.entryCount - a.entryCount)
+        .slice(0, 3);
     }
+
+    return ok(summaries, "Journals fetched");
+  } catch (error) {
+    return serverError(error);
+  }
 }

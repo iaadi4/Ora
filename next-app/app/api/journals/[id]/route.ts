@@ -1,207 +1,113 @@
-import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/lib/auth";
+import { NextRequest } from "next/server";
 import { HttpStatus } from "@/lib/http-status";
-import { PrismaClient } from "@/app/generated/prisma";
+import { fail, getUser, ok, serverError, unauthorized } from "@/lib/api-server";
+import { prisma } from "@/lib/prisma";
+import { deleteAudio } from "@/lib/s3";
 
-const prisma = new PrismaClient();
+type Context = { params: Promise<{ id: string }> };
 
-export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
+const MAX_TITLE_LENGTH = 80;
+const MAX_NOTE_LENGTH = 5000;
+
+const withEntries = {
+  entries: { orderBy: { createdAt: "desc" as const } },
+};
+
+const notFound = () =>
+  fail("This journal doesn't exist or was deleted.", HttpStatus.NOT_FOUND);
+
+export async function GET(req: NextRequest, { params }: Context) {
   try {
-    const session = await auth.api.getSession({
-        headers: req.headers
+    const { id } = await params;
+    const user = await getUser(req);
+    if (!user) return unauthorized();
+
+    const journal = await prisma.journal.findFirst({
+      where: { id, userId: user.id },
+      include: withEntries,
     });
-    const user = session?.user;
+    if (!journal) return notFound();
 
-    if (!user) {
-        return NextResponse.json({
-            success: false,
-            message: "Please login before accessing journal",
-            error: {
-                message: "Unauthorized access"
-            }
-        },{
-            status: HttpStatus.UNAUTHORIZED
-        });
-    }
-
-    const journal = await prisma.journal.findUnique({
-        where: {
-            id,
-            userId: user.id,
-        },
-        include: {
-            entries: true
-        }
-    });
-
-    if (!journal) {
-        return NextResponse.json({
-            success: false,
-            message: "Journal not found",
-            error: {
-                message: "Invalid journal ID or access denied"
-            }
-        },{
-            status: HttpStatus.NOT_FOUND
-        });
-    }
-
-    return NextResponse.json({
-        success: true,
-        message: "Journal fetched successfully",
-        data: journal,
-    },{
-        status: HttpStatus.OK
-    });
-    
-    } catch (error) {
-        console.error(error);
-        return NextResponse.json({
-            success: false,
-            message: "Internal Server Error",
-            error
-        },{
-            status: HttpStatus.INTERNAL_SERVER_ERROR
-        });
-    }
+    return ok(journal, "Journal fetched");
+  } catch (error) {
+    return serverError(error);
+  }
 }
 
+export async function PUT(req: NextRequest, { params }: Context) {
+  try {
+    const { id } = await params;
+    const user = await getUser(req);
+    if (!user) return unauthorized();
 
-export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-    try {
-        const { id } = await params;
-        const session = await auth.api.getSession({
-            headers: req.headers
-        });
-        const user = session?.user;
+    const body = await req.json().catch(() => null);
+    const data: { title?: string; content?: string | null } = {};
 
-        if (!user) {
-            return NextResponse.json({
-                success: false,
-                message: "Please login before accessing journal",
-                error: {
-                    message: "Unauthorized access"
-                }
-            },{
-                status: HttpStatus.UNAUTHORIZED
-            });
-        }
-
-        const { content, title } = await req.json();
-        const userId = user.id;
-
-        let journal = await prisma.journal.findFirst({
-            where: {
-                id,
-                userId
-            }
-        })
-
-        if (!journal) {
-            return NextResponse.json({
-                success: false,
-                message: "Journal not found",
-                error: {
-                    message: "Invalid journal ID or access denied"
-                }
-            },{
-                status: HttpStatus.NOT_FOUND
-            });
-        }
-
-        journal = await prisma.journal.update({
-            where: {
-                id,
-                userId
-            },
-            data: {
-                content,
-                title
-            }
-        })
-
-        return NextResponse.json({
-            success: true,
-            message: "Journal updated successfully",
-            data: journal
-        }, {
-            status: HttpStatus.OK
-        })
-
-    } catch (error) {
-        console.error(error);
-        return NextResponse.json({
-            success: false,
-            message: "Internal Server Error",
-            error
-        },{
-            status: HttpStatus.INTERNAL_SERVER_ERROR
-        });
+    if (body?.title !== undefined) {
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      if (!title) {
+        return fail("Give the journal a title.", HttpStatus.BAD_REQUEST);
+      }
+      if (title.length > MAX_TITLE_LENGTH) {
+        return fail(
+          `Keep the title under ${MAX_TITLE_LENGTH} characters.`,
+          HttpStatus.BAD_REQUEST
+        );
+      }
+      data.title = title;
     }
+
+    if (body?.content !== undefined) {
+      const content =
+        typeof body.content === "string" ? body.content.trim() : "";
+      if (content.length > MAX_NOTE_LENGTH) {
+        return fail(
+          `Keep the note under ${MAX_NOTE_LENGTH} characters.`,
+          HttpStatus.BAD_REQUEST
+        );
+      }
+      data.content = content || null;
+    }
+
+    const existing = await prisma.journal.findFirst({
+      where: { id, userId: user.id },
+      select: { id: true },
+    });
+    if (!existing) return notFound();
+
+    const journal = await prisma.journal.update({
+      where: { id },
+      data,
+      include: withEntries,
+    });
+    return ok(journal, "Journal updated");
+  } catch (error) {
+    return serverError(error);
+  }
 }
 
-export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-    try {
-        const { id } = await params;
-        const session = await auth.api.getSession({
-            headers: req.headers
-        });
-        const user = session?.user;
+export async function DELETE(req: NextRequest, { params }: Context) {
+  try {
+    const { id } = await params;
+    const user = await getUser(req);
+    if (!user) return unauthorized();
 
-        if (!user) {
-            return NextResponse.json({
-                success: false,
-                message: "Please login before accessing journal",
-                error: {
-                    message: "Unauthorized access"
-                }
-            },{
-                status: HttpStatus.UNAUTHORIZED
-            });
-        }
+    const journal = await prisma.journal.findFirst({
+      where: { id, userId: user.id },
+      include: { entries: { select: { audioUrl: true } } },
+    });
+    if (!journal) return notFound();
 
-        const userId = user.id;
-        const journal = await prisma.journal.findFirst({
-            where: {
-                id,
-                userId
-            }
-        })
+    // Recordings have to go first: the database won't remove a journal
+    // that still has entries pointing at it.
+    await prisma.$transaction([
+      prisma.entry.deleteMany({ where: { journalId: id } }),
+      prisma.journal.delete({ where: { id } }),
+    ]);
+    await deleteAudio(journal.entries.map((entry) => entry.audioUrl));
 
-        if(!journal) {
-            return NextResponse.json({
-                success: false,
-                message: "Journal with this id not found",
-                error: {
-                    message: "Journal doesn't exist"
-                }
-            })
-        }
-
-        await prisma.journal.delete({
-            where: {
-                id,
-                userId
-            }
-        })
-
-        return NextResponse.json({
-            success: true,
-            message: "Journal deleted successfully",
-            data: {}
-        }, {
-            status: HttpStatus.OK
-        })
-
-    } catch (error) {
-        console.error(error);
-        return NextResponse.json({
-            success: false,
-            message: "Internal Server Error",
-            error
-        },{
-            status: HttpStatus.INTERNAL_SERVER_ERROR
-        });
-    }
+    return ok({ id }, "Journal deleted");
+  } catch (error) {
+    return serverError(error);
+  }
 }

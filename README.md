@@ -13,11 +13,12 @@
 
 ## Features
 
-- **Audio Recording & Upload** - Seamlessly record or upload audio files
+- **Audio Recording & Upload** - Record from your microphone in the browser, or upload audio files
 - **AI Transcription** - Powered by OpenAI Whisper for accurate speech-to-text
 - **Emotion Analysis** - Detect emotions in your journal entries using advanced NLP
 - **Journal Management** - Organize entries into multiple journals
 - **Top Journals** - Track your most active journals
+- **Mood Strip** - See each journal's recordings at a glance, coloured by emotion
 - **PDF Export** - Export your thoughts as beautifully formatted PDFs
 - **Secure Authentication** - Protected user sessions with Better Auth
 - **Cloud Storage** - Reliable audio storage with AWS S3
@@ -38,37 +39,35 @@ The application follows a microservices architecture with clear separation of co
 
 ### Prerequisites
 
-- Node.js 18+ and Yarn
-- Python 3.8+
+- Node.js 20+ and Yarn
+- Python 3.9+ and ffmpeg (Whisper uses ffmpeg to decode audio)
 - PostgreSQL database (or Prisma Accelerate)
 - AWS S3 bucket
 
 ### Installation
 
-**1. Clone the Repository**
+**1. Clone the repository**
 
 ```bash
 git clone https://github.com/iaadi4/Ora.git
 cd Ora
 ```
 
-**2. Frontend Setup**
+**2. Web app setup**
 
 ```bash
-# Install dependencies
+cd next-app
 yarn install
-
-# Set up environment variables
-.env
+cp .env.example .env   # then fill in the values
 ```
 
-**Environment Variables:**
+**Environment variables:**
 ```env
 # Authentication (Better Auth)
 BETTER_AUTH_SECRET="your-secret-key"
 BETTER_AUTH_URL="http://localhost:3000"
 
-# Database (Prisma Accelerate)
+# Database (direct connection string, or Prisma Accelerate)
 DATABASE_URL="prisma+postgres://accelerate.prisma-data.net/?api_key=your-api-key"
 
 # AWS S3
@@ -76,72 +75,76 @@ AWS_ACCESS_KEY_ID="your-access-key"
 AWS_SECRET_ACCESS_KEY="your-secret-key"
 AWS_BUCKET_NAME="your-bucket-name"
 BUCKET_REGION="eu-north-1"
+
+# Transcription service
+ML_SERVER_URL="http://localhost:8000"
 ```
 
-**3. Database Setup**
+**3. Database setup**
 
 ```bash
 # Generate Prisma client
 yarn prisma generate
 
-# Run migrations (if using direct database connection)
+# Run migrations (if using a direct database connection)
 yarn prisma migrate dev
 ```
 
-**4. Whisper Server Setup**
+**4. Whisper server setup**
 
 ```bash
-# Navigate to whisper-server directory
-cd whisper-server
+cd ../whisper-server
+
+# Create and activate a virtual environment
+python -m venv .venv
+source .venv/bin/activate
 
 # Install dependencies
 pip install -r requirements.txt
 
-# Activate virtual environment
-source .venv/bin/activate
-
 # Start the service
-uvicorn main:app --host 0.0.0.0 --port 8000
+uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
-**5. Start the Application**
+**5. Start the application**
 
 ```bash
-# Start Next.js development server
+cd ../next-app
 yarn dev
 ```
 
-The application will be available at `http://localhost:3000`
+The application will be available at `http://localhost:3000`.
+
+Recording from the microphone needs a secure page: `localhost` works, and
+anything else must be served over https.
 
 ## Project Structure
 
 ```
-audio-journal/
-├── app/
-│   ├── (pages)/
-│   ├── api/
-│   │   ├── auth/[...all]/
-│   │   ├── export-pdf/
-│   │   ├── journals/
-│   │   ├── records/
-│   │   └── transcribe/
-│   ├── generated/
-│   │   └── prisma/           # Generated Prisma client
-│   ├── globals.css
-│   ├── layout.tsx
-│   └── page.tsx
-├── components/
-├── helper/
-├── lib/
-├── prisma/
-│   └── schema.prisma
-├── public/
-├── whisper-server/
-│   ├── __pycache__/
-│   ├── .venv/
-│   ├── main.py
-│   └── requirements.txt
-└── [configuration files]
+Ora/
+├── next-app/
+│   ├── app/
+│   │   ├── (pages)/
+│   │   │   ├── (auth)/           # login, signup
+│   │   │   └── (app)/            # home, journal list, journal (signed-in only)
+│   │   ├── api/
+│   │   │   ├── auth/[...all]/
+│   │   │   ├── export-pdf/
+│   │   │   ├── journals/
+│   │   │   ├── records/
+│   │   │   └── transcribe/
+│   │   ├── generated/prisma/     # Generated Prisma client
+│   │   ├── globals.css           # Colours, fonts and shared styles
+│   │   ├── layout.tsx
+│   │   └── page.tsx              # Landing page
+│   ├── components/               # Header, journal cards, dialogs, recorder
+│   │   └── ui/                   # Button, input, dialog, menu
+│   ├── hooks/
+│   ├── lib/                      # Auth, Prisma, S3, formatting helpers
+│   └── prisma/schema.prisma
+└── whisper-server/
+    ├── app.py
+    └── requirements.txt
 ```
 
 ## AI Models
@@ -235,15 +238,21 @@ Make sure to set these in your deployment platform:
 - `AWS_SECRET_ACCESS_KEY`
 - `AWS_BUCKET_NAME`
 - `BUCKET_REGION`
+- `ML_SERVER_URL` (where the transcription service is reachable)
 
-### ML Service (Docker)
-```dockerfile
-FROM python:3.9-slim
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install -r requirements.txt
-COPY . .
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+### Docker
+
+Both services have a Dockerfile. Environment variables are passed in at run
+time and are not baked into the image.
+
+```bash
+# Web app
+docker build -t ora next-app
+docker run --env-file next-app/.env -p 3000:3000 ora
+
+# Transcription service
+docker build -t ora-whisper whisper-server
+docker run -p 8000:8000 ora-whisper
 ```
 
 ## Package Management
@@ -262,6 +271,9 @@ yarn add -D package-name
 
 # Start development server
 yarn dev
+
+# Check code style
+yarn lint
 
 # Build for production
 yarn build

@@ -1,106 +1,81 @@
-import { NextRequest, NextResponse } from "next/server";
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
-import { createWriteStream, readFileSync, unlinkSync } from "fs";
-import { pipeline } from "stream/promises";
-import { v4 as uuidv4 } from "uuid";
-import fetch from "node-fetch";
+import { NextRequest } from "next/server";
 import { HttpStatus } from "@/lib/http-status";
-import { PrismaClient } from "@/app/generated/prisma";
-
-const prisma = new PrismaClient();
-const s3 = new S3Client({ region: process.env.BUCKET_REGION });
+import { fail, getUser, ok, serverError, unauthorized } from "@/lib/api-server";
+import { prisma } from "@/lib/prisma";
+import { getAudio } from "@/lib/s3";
 
 const mlServerUrl = process.env.ML_SERVER_URL || "http://localhost:8000";
 
-function parseS3Url(url: string) {
-  const match = url.match(
-    /^https?:\/\/([^\.]+)\.s3[.-]([a-z0-9-]+)\.amazonaws\.com\/(.+)$/
-  );
-  if (!match) throw new Error("Invalid S3 URL");
-  return {
-    bucket: match[1],
-    region: match[2],
-    key: decodeURIComponent(match[3]),
-  };
+interface TranscriptionResult {
+  text: string;
+  language?: string;
+  top_emotion?: { label: string; score: number };
 }
 
+/** Transcribes one of the signed-in user's recordings and saves the result. */
 export async function POST(req: NextRequest) {
-  const { s3Url } = await req.json();
-
-  if (!s3Url) {
-    return NextResponse.json({
-      success: false,
-      message: "Missing required fields",
-      error:  {
-        message: "Missing s3Url param"
-      }
-    },{
-      status: HttpStatus.BAD_REQUEST
-    });
-  }
-
   try {
-    const { bucket, key } = parseS3Url(s3Url);
-    const tempFilePath = `/tmp/${uuidv4()}.mp3`;
+    const user = await getUser(req);
+    if (!user) return unauthorized();
 
-    const command = new GetObjectCommand({ Bucket: bucket, Key: key });
-    const response = await s3.send(command);
-    await pipeline(
-      response.Body as NodeJS.ReadableStream,
-      createWriteStream(tempFilePath)
-    );
-
-    const fileBuffer = readFileSync(tempFilePath);
-
-    const formData = new FormData();
-    formData.append("file", new File([fileBuffer], "audio.mp3", { type: "audio/mpeg" }));
-
-    const fastApiResponse = await fetch(mlServerUrl + "/transcribe", {
-      method: "POST",
-      body: formData,
-    });
-
-    unlinkSync(tempFilePath);
-
-    if (!fastApiResponse.ok) {
-      const text = await fastApiResponse.text();
-      return NextResponse.json({
-        success: false,
-        message: "Failed to transcribe audio",
-        error: text
-      },{
-        status: fastApiResponse.status
-      });
+    const body = await req.json().catch(() => null);
+    if (typeof body?.entryId !== "string") {
+      return fail("Choose a recording to transcribe.", HttpStatus.BAD_REQUEST);
     }
 
-    const result = await fastApiResponse.json() as { 
-      text: string, 
-      top_emotion: { 
-        label: string, 
-        score: number 
-      } 
-    };
-    
-    await prisma.entry.updateMany({
-      where: {
-        audioUrl: s3Url
-      },
-      data: {
-        transcript: result.text,
-        sentiment: result.top_emotion,
-      }
-      }
-    )
-
-    return NextResponse.json(result);
-  } catch (err: unknown) {
-    console.error("Error:", err);
-    return NextResponse.json({
-      success: false,
-      message: "Internal server error",
-      error: err || "Unknown error"
-    },{
-      status: HttpStatus.INTERNAL_SERVER_ERROR
+    const entry = await prisma.entry.findFirst({
+      where: { id: body.entryId, userId: user.id },
     });
+    if (!entry) {
+      return fail(
+        "That recording doesn't exist any more.",
+        HttpStatus.NOT_FOUND
+      );
+    }
+
+    const audio = await getAudio(entry.audioUrl);
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([audio.bytes as BlobPart], {
+        type: audio.contentType?.startsWith("audio/")
+          ? audio.contentType
+          : "audio/mpeg",
+      }),
+      "audio"
+    );
+
+    let response: Response;
+    try {
+      response = await fetch(`${mlServerUrl}/transcribe`, {
+        method: "POST",
+        body: form,
+      });
+    } catch {
+      return fail(
+        "The transcription service isn't reachable. Check that it's running, then try again.",
+        HttpStatus.SERVICE_UNAVAILABLE
+      );
+    }
+    if (!response.ok) {
+      console.error("Transcription service error:", await response.text());
+      return fail(
+        "The recording couldn't be transcribed. Try again.",
+        HttpStatus.BAD_GATEWAY
+      );
+    }
+
+    const result = (await response.json()) as TranscriptionResult;
+    const updated = await prisma.entry.update({
+      where: { id: entry.id },
+      data: {
+        transcript: result.text.trim(),
+        ...(result.top_emotion ? { sentiment: result.top_emotion } : {}),
+        ...(result.language ? { language: result.language } : {}),
+      },
+    });
+    return ok(updated, "Transcribed");
+  } catch (error) {
+    return serverError(error);
   }
 }

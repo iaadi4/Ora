@@ -1,10 +1,8 @@
-/** @type {import('next').NextConfig} */
- 
-module.exports = {
-  experimental: {
-    serverActions: {
-      bodySizeLimit: '10mb',
-    }
-  },
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  // pdfkit reads its font files from disk, so it can't be bundled.
   serverExternalPackages: ["pdfkit"],
-}
+};
+
+export default nextConfig;

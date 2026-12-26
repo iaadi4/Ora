@@ -29,7 +29,7 @@
     }
   },
   "include": [
-    "next-app/next-env.d.ts",
+    "next-env.d.ts",
     "**/*.ts",
     "**/*.tsx",
     ".next/types/**/*.ts",
